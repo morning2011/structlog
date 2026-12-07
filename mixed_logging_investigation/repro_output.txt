@@ -1,0 +1,123 @@
+
+====================================================================================
+A. 规范共用链：来源标记决定预处理范围；foreign_pre_chain 按出口重跑
+====================================================================================
+
+-- JSON receiver output --
+{"order_id": "O-9", "event": "order A-1001", "tenant_id": "acme-7", "platform": "platform-core", "enrich_call_no": 1, "level": "info", "timestamp": "SEQ-0001"}
+{"event": "biz failed", "tenant_id": "acme-7", "platform": "platform-core", "enrich_call_no": 2, "level": "error", "timestamp": "SEQ-0002", "exception": "Traceback (most recent call last):\n  File \"/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py\", line 227, in scenario_a\n    raise RuntimeError(\"biz boom\")\nRuntimeError: biz boom"}
+{"event": "vendor call svc-42", "tenant_id": "acme-7", "platform": "platform-core", "enrich_call_no": 3, "level": "info", "timestamp": "SEQ-0003"}
+{"event": "vendor failed", "tenant_id": "acme-7", "platform": "platform-core", "enrich_call_no": 5, "level": "error", "timestamp": "SEQ-0005", "exception": "Traceback (most recent call last):\n  File \"/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py\", line 234, in scenario_a\n    raise ValueError(\"vendor boom\")\nValueError: vendor boom"}
+
+-- TEXT receiver output --
+SEQ-0001 [info     ] order A-1001                   enrich_call_no=1 order_id=O-9 platform=platform-core tenant_id=acme-7
+SEQ-0002 [error    ] biz failed                     enrich_call_no=2 platform=platform-core tenant_id=acme-7
+Traceback (most recent call last):
+  File "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", line 227, in scenario_a
+    raise RuntimeError("biz boom")
+RuntimeError: biz boom
+SEQ-0004 [info     ] vendor call svc-42             enrich_call_no=4 platform=platform-core tenant_id=acme-7
+SEQ-0006 [error    ] vendor failed                  enrich_call_no=6 platform=platform-core tenant_id=acme-7
+Traceback (most recent call last):
+  File "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", line 234, in scenario_a
+    raise ValueError("vendor boom")
+ValueError: vendor boom
+  [PASS] A1 four records reached both exits
+  [PASS] A2 source flags: structlog,structlog,foreign,foreign
+  [PASS] A3 business message interpolated in configure chain (stage 0)
+  [PASS] A4 contextvars business attr reaches BOTH sources via merge_contextvars
+  [PASS] A5 structlog enrichment ran ONCE at call time -> identical at both exits
+  [PASS] A6 original structlog record.msg is the staged dict with the shared value
+  [PASS] A7 foreign message interpolation deferred to format() via getMessage
+  [PASS] A8 original foreign record still has raw template + args (not interpolated)
+  [PASS] A9 foreign pre-chain re-ran PER EXIT -> seq/timestamp differ between receivers
+
+  (enricher singleton total calls across the run: 6)
+
+====================================================================================
+B1. 业务链缺少 wrap_for_formatter：标记丢失 -> 已渲染事件被二次加工
+====================================================================================
+
+-- output of the only exit --
+{"event": "{\"x\": 1, \"event\": \"hello\", \"level\": \"info\"}", "_record": "<LogRecord: biz.double, 20, /srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py, 321, \"{\"x\": 1, \"event\": \"hello\", \"level\": \"info\"}\">", "_from_structlog": false}
+  [PASS] B1 outer event is the previously rendered JSON document (double render)
+  [PASS] B1 formatter saw _from_structlog=False (misclassified as foreign)
+  [PASS] B1 original record.msg is the first-render JSON string, no markers
+
+====================================================================================
+B2. 补充逻辑多层挂载 + 嵌套对象原地修改：重复加工与出口串改
+====================================================================================
+
+-- JSON receiver line --
+{"tags": ["seed-tag", "json"], "event": "do-it", "steps": ["structlog-chain", "json-exit"], "seen_structlog-chain": true, "seen_json-exit": true}
+-- TEXT receiver line --
+do-it                          seen_structlog-chain=True seen_text-exit=True steps=['structlog-chain', 'json-exit', 'text-exit'] tags=['seed-tag', 'json', 'text']
+
+-- original record.msg after both exits ran --
+steps = ['structlog-chain', 'json-exit', 'text-exit']
+caller's tags list = ['seed-tag', 'json', 'text']
+  [PASS] B2 JSON exit saw chain+json steps (its render happens before text)
+  [PASS] B2 TEXT exit saw the accumulated list including the JSON exit's append
+  [PASS] B2 top-level keys stay isolated per exit (shallow copy boundary)
+  [PASS] B2 nested business list shared by reference was mutated by both exits
+  [PASS] B2 the two receivers therefore report inconsistent tag history
+
+====================================================================================
+C. 平台把同一记录发往两接收端：复制粒度决定是否互相改变事件
+====================================================================================
+
+C1 shared single dict across two pipelines -> KeyError: '_record'
+  [PASS] C1 sharing one event dict makes the 2nd meta-removal delete fail
+C2 exit1 items: ['book', 'item-by-exit1']
+C2 exit2 items: ['book', 'item-by-exit1', 'item-by-exit2']
+C2 pristine base items after fan-out: ['book', 'item-by-exit1', 'item-by-exit2']
+  [PASS] C2 per-exit SHALLOW copies still share the nested biz dict/list
+C3 exit1 items: ['book', 'item-by-exit1']
+C3 exit2 items: ['book', 'item-by-exit2']
+C3 pristine base items after fan-out: ['book']
+  [PASS] C3 per-exit DEEP copies fully isolate the business event graph
+
+====================================================================================
+D2. pass_foreign_args=True 且出口链含 PositionalArgumentsFormatter：双重插值
+====================================================================================
+  reproduced: TypeError: not all arguments converted during string formatting
+  [PASS] D2 re-applying % args to an already interpolated message raises
+
+====================================================================================
+D3. 异常展示放在各出口自己的链中：同一记录得到两种异常表示
+====================================================================================
+
+-- JSON receiver (structured tracebacks) --
+{"event": "biz boom", "level": "error", "exception": [{"exc_type": "RuntimeError", "exc_value": "biz-failure", "exc_notes": [], "syntax_error": null, "is_cause": false, "frames": [{"filename": "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", "lineno": 555, "name": "scenario_d3_exception_stages", "locals": {"j": "<Sink (DEBUG)>", "t": "<Sink (DEBUG)>", "spy": " ...
+{"event": "vendor boom", "exception": [{"exc_type": "RuntimeError", "exc_value": "vendor-failure", "exc_notes": [], "syntax_error": null, "is_cause": false, "frames": [{"filename": "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", "lineno": 555, "name": "scenario_d3_exception_stages", "locals": {"j": "<Sink (DEBUG)>", "t": "<Sink (DEBUG)>", "spy": "<Spy (DEBUG) ...
+
+-- TEXT receiver (plain traceback) --
+[error    ] biz boom
+Traceback (most recent call last):
+  File "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", line 555, in scenario_d3_exception_stages
+    raise RuntimeError(f"{who}-failure")
+RuntimeError: biz-failure
+vendor boom
+Traceback (most recent call last):
+  File "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", line 555, in scenario_d3_exception_stages
+    raise RuntimeError(f"{who}-failure")
+RuntimeError: vendor-failure
+  [PASS] D3 JSON exit renders structured exception lists for BOTH sources
+  [PASS] D3 text exit renders full traceback strings for BOTH sources
+  [PASS] D3 each exit independently chose its exception representation
+
+====================================================================================
+D4. keep_exc_info=True 且链内已渲染异常：structlog 字段 + stdlib 追加重复
+====================================================================================
+
+-- formatted output (raw, newlines visible as real breaks) --
+{"event": "dup-event", "exception": "Traceback (most recent call last):\n  File \"/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py\", line 607, in scenario_d4_duplicate_traceback\n    raise RuntimeError(\"dup-failure\")\nRuntimeError: dup-failure"}
+Traceback (most recent call last):
+  File "/srv/fb2/morning2011/0278-structlog-9-f7bf1067/mixed_logging_investigation/repro.py", line 607, in scenario_d4_duplicate_traceback
+    raise RuntimeError("dup-failure")
+RuntimeError: dup-failure
+  [PASS] D4 traceback header appears twice (inside JSON field + stdlib append)
+
+####################################################################################
+CHECKS: 25 passed, 0 failed
+####################################################################################
